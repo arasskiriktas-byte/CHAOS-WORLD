@@ -3130,16 +3130,70 @@ let n=0,t0=performance.now(),res=1,bad=0;
 {
 renderer.xr.enabled=true;renderer.xr.setReferenceSpaceType('local-floor');
 const rig=new THREE.Group();scene.add(rig);
-const hand={},ctr=[0,1].map(i=>{const c=renderer.xr.getController(i);rig.add(c);
+const hand={},grip={},ctr=[0,1].map(i=>{const c=renderer.xr.getController(i),gr=renderer.xr.getControllerGrip(i);rig.add(c,gr);
   c.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([V(0,0,0),V(0,0,-3)]),new THREE.LineBasicMaterial({color:0x66ffff})));
-  c.addEventListener('connected',e=>{c.userData.src=e.data;hand[e.data.handedness]=c});
+  c.addEventListener('connected',e=>{c.userData.src=e.data;hand[e.data.handedness]=c;grip[e.data.handedness]=gr});
   c.addEventListener('disconnected',()=>{c.userData.src=null});return c});
 const items=[['part','wood','Ahşap'],['part','metal','Metal'],['part','glass','Cam'],['part','tnt','TNT'],['part','wheel','Tekerlek'],['part','seat','Koltuk'],['veh','car','Araba'],['veh','heli','Helikopter']];
 let rigYaw=0,prev={},snapped=false,item=0,label=null,labelT=0,shadows=true;
 function say(t){if(label)rig.remove(label);label=sprite(t);label.scale.multiplyScalar(.35);rig.add(label);labelT=1.8}
+
+/* ---- birinci şahıs: kamera her zaman karakterin gözünde ---- */
+const head={p:V(0,1.6,0),q:new THREE.Quaternion()};   // kafanın oyun alanındaki (rig) yeri
+let floorCal=null,lastHead=null,lastVehYaw=null,startYaw=null;
+function readHead(){
+  const f=renderer.xr.getFrame(),space=renderer.xr.getReferenceSpace(),t=f&&space&&f.getViewerPose(space)?.transform;
+  if(!t)return false;
+  head.p.set(t.position.x,t.position.y,t.position.z);
+  head.q.set(t.orientation.x,t.orientation.y,t.orientation.z,t.orientation.w);
+  return true;
+}
+// yere ya da gökyüzüne bakarken de kararlı kalan yön açısı
+const yawOf=q=>{const f=V(0,0,-1).applyQuaternion(q),u=V(0,1,0).applyQuaternion(q);f.addScaledVector(u,-f.y);return Math.atan2(-f.x,-f.z)};
+const bodyYaw=()=>rigYaw+yawOf(head.q);
+const headWorld=()=>head.p.clone().applyAxisAngle(UP,rigYaw).add(rig.position);
+function eyeAt(smoothed){
+  const s=player.s;
+  if(player.rag){const p=V().copy(player.rag[1].position);p.y=Math.max(p.y+.15*s,groundY(p.x,p.z)+.35);return p}
+  const v=player.seated;
+  if(v){
+    if(player.sat)return V(0,.06*s,-.14*s).applyQuaternion(v.obj.quaternion).add(player.meshes[1].g.position);
+    return V(0,v.type==='tank'?2.4:1.3,-.3).applyQuaternion(v.obj.quaternion).add(v.obj.position);
+  }
+  // fizik 60 Hz, başlık 72-120 Hz: görüntü titremesin diye aradaki süreyi hızla tamamla
+  const b=player.root,t=smoothed?Math.min(acc,1/60):0;
+  return V(b.position.x+b.velocity.x*t,b.position.y+b.velocity.y*t+.76*s,b.position.z+b.velocity.z*t);
+}
+function placeRig(smoothed){
+  const v=player.seated;
+  if(v){ // araç dönünce görüş de döner
+    const f=V(0,0,-1).applyQuaternion(v.obj.quaternion);
+    if(Math.hypot(f.x,f.z)>.3){
+      const y=Math.atan2(-f.x,-f.z);
+      if(lastVehYaw===null)rigYaw=y-yawOf(head.q);
+      else{const d=Math.atan2(Math.sin(y-lastVehYaw),Math.cos(y-lastVehYaw));if(Math.abs(d)<.5)rigYaw+=d}
+      lastVehYaw=y;
+    }
+  }else lastVehYaw=null;
+  const e=eyeAt(smoothed),off=V(head.p.x,0,head.p.z).applyAxisAngle(UP,rigYaw);
+  rig.position.set(e.x-off.x,e.y-(floorCal??head.p.y),e.z-off.z);
+  rig.rotation.y=rigYaw;rig.updateMatrixWorld(true);
+}
+function track(){
+  if(!readHead())return;
+  if(startYaw!==null){rigYaw=startYaw-yawOf(head.q);startYaw=null}
+  if(floorCal===null)floorCal=head.p.y;else if(head.p.y>floorCal+.15)floorCal=head.p.y-.15;
+  // odada yürürsen karakter de yürür
+  if(lastHead&&!player.seated&&!player.rag){
+    const d=V(head.p.x-lastHead.x,0,head.p.z-lastHead.z).applyAxisAngle(UP,rigYaw);
+    if(d.lengthSq()<.09){const b=player.root;b.position.x+=d.x;b.position.z+=d.z;b.aabbNeedsUpdate=true;if(d.lengthSq()>1e-6)b.wakeUp()}
+  }
+  lastHead=(lastHead||V()).copy(head.p);
+}
+
 /* goril hareketi (Gorilla Tag mantığı): el yüzeye bastırırken gövde ters yöne itilir, kaldırınca hemen bırakır,
    hızlı itip bırakınca fırlarsın. Duvarda el kayar, asılı kalınmaz. */
-const gloves=['left','right'].map(h=>{const g=new THREE.Group();g.add(bx(0x8a5a38,.16,.12,.2,0,0,0));g.visible=false;scene.add(g);return{h,g,anchor:null,n:null}});
+const gloves=['left','right'].map(h=>{const g=new THREE.Group();g.add(bx(0x8a5a38,.14,.08,.17,0,0,0),bx(0x8a5a38,.045,.05,.09,h==='left'?.09:-.09,0,.01));g.visible=false;scene.add(g);return{h,g,anchor:null,n:null}});
 const ARM=1.5;           // kol uzatma çarpanı
 const hist=[];let held2=false,freeT=1;
 function surface(head,tip,b){
@@ -3195,17 +3249,74 @@ function gorillaStep(dt,head,tips){
   }
   return{touch,push};
 }
+function handTips(){
+  const hw=headWorld(),reach=(player.seated?1:ARM)*player.s; // araçta kollar gerçek boyda
+  return gloves.map(a=>{const c=hand[a.h];a.g.visible=!!c?.userData.src&&!player.rag;if(!a.g.visible)return null;
+    const at=grip[a.h]?.visible?grip[a.h]:c;
+    c.getWorldQuaternion(a.g.quaternion);return at.getWorldPosition(V()).sub(hw).multiplyScalar(reach).add(hw)});
+}
 function arms(dt){
-  const head=renderer.xr.getCamera().getWorldPosition(V());
-  const active=!player.seated&&!player.rag;
-  const tips=gloves.map(a=>{const c=hand[a.h];a.g.visible=!!c&&active;if(!a.g.visible)return null;
-    c.getWorldQuaternion(a.g.quaternion);return c.getWorldPosition(V()).sub(head).multiplyScalar(ARM).add(head)});
-  if(!active){for(const a of gloves)a.anchor=null;held2=false;hist.length=0;return}
-  const r=gorillaStep(dt,head,tips);
-  rig.position.add(r.push);rig.updateMatrixWorld(true);
+  const tips=handTips();
+  if(player.seated||player.rag){for(const a of gloves)a.anchor=null;held2=false;hist.length=0;return}
+  gorillaStep(dt,headWorld(),tips);
   for(const a of gloves)if(a.hit){const s=hand[a.h]?.userData.src?.gamepad?.hapticActuators?.[0];s?.pulse?.(.5,30);hiss(.05,900,.08)}
 }
 window.__gorilla={step:gorillaStep,gloves};
+
+/* ---- görünen gövde ve kollar ---- */
+const limb=()=>{const m=bx(0xffffff,1,1,1,0,0,0);m.visible=false;scene.add(m);return m};
+const vrArms=[0,1].map(()=>({up:limb(),fore:limb()}));
+function bone(m,a,b,thick){
+  const d=V().subVectors(b,a),l=d.length();
+  m.position.copy(a).addScaledVector(d,.5);m.scale.set(thick,Math.max(l,.01),thick);
+  m.quaternion.setFromUnitVectors(UP,l>1e-4?d.divideScalar(l):UP);
+}
+function vrBody(){
+  const P=player,s=P.s,M=P.meshes,v=P.seated,hw=headWorld();
+  if(P.rag){M.forEach((m,i)=>m.g.visible=i!==1);for(const a of vrArms)a.up.visible=a.fore.visible=false;return}
+  let Q=new THREE.Quaternion().setFromAxisAngle(UP,bodyYaw()),chest;
+  const at=(x,y,z)=>V(x*s,y*s,z*s).applyQuaternion(Q).add(hw);
+  if(v){
+    M.forEach((m,i)=>m.g.visible=!!P.sat&&(i===0||i>3)); // kafa ve eski kollar gizli
+    if(P.sat){Q=M[0].g.quaternion.clone();chest=V(0,.22*s,0).applyQuaternion(Q).add(M[0].g.position)}
+    else chest=at(0,-.36,.19);
+  }else{
+    P.yaw=bodyYaw();
+    M.forEach((m,i)=>m.g.visible=i===0||i>3);
+    M[0].g.position.copy(at(0,-.58,.19));M[0].g.quaternion.copy(Q);
+    const footY=rig.position.y+(floorCal??head.p.y)-(.76+P.rig.feet)*s,hip=at(0,-.93,.19);
+    const len=clamp(hip.y-footY,.12*s,s),amp=P.grounded()?clamp(Math.hypot(P.vel.x,P.vel.z)/6,0,1)*.7:0;
+    for(const i of [4,5]){ // bacaklar: eğilince kısalır, yürürken sallanır
+      const side=i===4?-1:1,g=M[i].g;
+      const q=Q.clone().multiply(new THREE.Quaternion().setFromAxisAngle(V(1,0,0),-side*Math.sin(P.phase)*amp));
+      g.position.set(side*.17*s,0,0).applyQuaternion(Q).add(hip).add(V(0,-len/2,0).applyQuaternion(q));
+      g.quaternion.copy(q);g.scale.y=len/(.76*s);
+    }
+    chest=at(0,-.36,.19);
+  }
+  const skin=M[2].g.children[0].material,shirt=M[2].g.children[1].material;
+  gloves.forEach((a,i)=>{
+    const side=i?1:-1,{up,fore}=vrArms[i];
+    up.visible=fore.visible=a.g.visible;if(!a.g.visible)return;
+    up.material=shirt;fore.material=skin;for(const m of a.g.children)m.material=skin;
+    a.g.scale.setScalar(s);
+    const sh=V(side*.36*s,0,0).applyQuaternion(Q).add(chest),wr=V(0,0,.08*s).applyQuaternion(a.g.quaternion).add(a.g.position);
+    const n=V().subVectors(wr,sh),d=n.length(),L=.38*s,elbow=V().addVectors(sh,wr).multiplyScalar(.5);
+    if(d<2*L&&d>1e-3){ // dirsek dışa ve aşağı bükülür
+      n.divideScalar(d);const pole=V(side*.7,-.6,.4).applyQuaternion(Q);pole.addScaledVector(n,-pole.dot(n)).normalize();
+      elbow.addScaledVector(pole,Math.sqrt(L*L-d*d/4));
+    }
+    bone(up,sh,elbow,.18*s);bone(fore,elbow,wr,.14*s);
+  });
+}
+function gunInHand(){
+  gun.visible=!player.seated&&!player.rag&&gloves[1].g.visible;
+  (hand.right||ctr[0]).getWorldQuaternion(gun.quaternion);
+  gun.position.copy(gloves[1].g.position).add(V(0,.17,-.06).applyQuaternion(gun.quaternion));
+}
+// VR'da mermi ve ışınlar eldeki silahtan çıkar
+const muzzle0=muzzle;muzzle=()=>renderer.xr.isPresenting&&gun.visible?V(0,0,-.7).applyQuaternion(gun.quaternion).add(gun.position):muzzle0();
+
 function vrTick(dt){
   if(openPanel)closePanels();
   const pad={};for(const h of ['left','right'])pad[h]=hand[h]?.userData.src?.gamepad;
@@ -3214,11 +3325,9 @@ function vrTick(dt){
   const L=pad.left?.axes||[],R=pad.right?.axes||[];
   const rx=R[2]||0;if(Math.abs(rx)>.7){if(!snapped)rigYaw-=Math.sign(rx)*Math.PI/6;snapped=true}else if(Math.abs(rx)<.3)snapped=false;
   const v=player.seated;
-  rig.position.copy(v?v.body.position:player.pos);rig.position.y-=v?.3:player.rag?.5:player.rig.feet*player.s+.25;
-  rig.rotation.y=rigYaw;rig.updateMatrixWorld(true);
+  track();placeRig(false);
   const aimC=hand.right||ctr[0],q=aimC.getWorldQuaternion(new THREE.Quaternion()),d=V(0,0,-1).applyQuaternion(q);
   cam.yaw=Math.atan2(-d.x,-d.z);cam.pitch=Math.asin(clamp(d.y,-1,1));
-  const hd=renderer.xr.getCamera().getWorldDirection(V()),delta=Math.atan2(-hd.x,-hd.z)-cam.yaw;
   let x=L[2]||0,y=L[3]||0;if(Math.hypot(x,y)<.15)x=y=0;
   if(v){input.fwd=y<-.3;input.back=y>.3;input.left=x<-.3;input.right=x>.3;input.ax=input.ay=0}
   else{input.fwd=input.back=input.left=input.right=false;input.ax=input.ay=0}
@@ -3231,24 +3340,27 @@ function vrTick(dt){
   edge('left',4,enterExit);
   edge('left',5,toggleRagdoll);
   edge('left',1,()=>{const [kind,key,n]=items[item=(item+1)%items.length];selected={kind,key};setTool(TOOLS.findIndex(t=>t.id==='build'));say('🧱 '+n)});
-  if(label){label.position.set(0,1.2,0).add(V(0,0,-1.2).applyQuaternion(renderer.xr.getCamera().quaternion));if((labelT-=dt)<0){rig.remove(label);label=null}}
+  if(label){label.position.set(0,-.12,-1.2).applyQuaternion(head.q).add(head.p);if((labelT-=dt)<0){rig.remove(label);label=null}}
 }
 const s9=step;step=dt=>{
-  vb.style.display=playing?'none':'';
+  vb.style.display=!playing||openPanel==='menu'?'':'none';
   const on=renderer.xr.isPresenting;if(on)vrTick(dt);
   s9(dt);
-  if(on){for(const m of player.meshes)m.g.visible=false;
-    const c=hand.right||ctr[0];rig.updateMatrixWorld(true);gun.position.copy(gloves[1].g.position);c.getWorldQuaternion(gun.quaternion);gun.visible=!player.seated&&!player.rag;
+  if(on){ // fizikten sonra: kamera, eller, gövde ve silah aynı kareye oturur
+    placeRig(true);
+    const tips=handTips();gloves.forEach((a,i)=>{if(tips[i])a.g.position.copy(a.anchor||tips[i])});
+    vrBody();gunInHand();
     camera.position.copy(eyePos())}};
 const vb=document.body.appendChild(el('button',{textContent:'🥽 VR’dan oyna',style:'position:fixed;left:50%;bottom:70px;transform:translateX(-50%);z-index:9999;padding:10px 18px;border:0;border-radius:10px;background:#6a2fb0;color:#fff;font:bold 15px sans-serif;cursor:pointer'}));
 vb.onclick=async()=>{try{
   if(renderer.xr.isPresenting)return renderer.xr.getSession().end();
   if(!navigator.xr||!(await navigator.xr.isSessionSupported('immersive-vr')))return alert('VR başlatılamadı. Başlığın bağlı olduğundan emin ol ve oyunu Chrome, Edge ya da Quest tarayıcısında aç (dosyayı indirip aç veya HTTPS bir siteye yükle).');
   const ses=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['local-floor']});
+  floorCal=null;lastHead=null;lastVehYaw=null;startYaw=cam.yaw;
   renderer.xr.setFramebufferScaleFactor(.8);await renderer.xr.setSession(ses);start();vb.style.display='none';
   shadows=sun.castShadow;sun.castShadow=false;rig.add(camera);scene.traverse(o=>{if(o.userData.still)o.visible=true});for(const e of ents)if(e.obj)e.obj.visible=true;for(const c of chars)for(const m of c.meshes)m.g.visible=true;
   vb.textContent='VR’dan çık';
-  ses.addEventListener('end',()=>{for(const a of gloves){a.g.visible=false;a.anchor=null}scene.add(camera);sun.castShadow=shadows;gun.visible=true;mouseL=false;for(const k in input)delete input[k];player.meshes.forEach(m=>m.g.visible=!player.seated);vb.textContent='🥽 VR’dan oyna'});
+  ses.addEventListener('end',()=>{for(const a of vrArms)a.up.visible=a.fore.visible=false;held2=false;hist.length=0;if(label){rig.remove(label);label=null}for(const a of gloves){a.g.visible=false;a.anchor=null}scene.add(camera);sun.castShadow=shadows;gun.visible=true;mouseL=false;for(const k in input)delete input[k];player.meshes.forEach(m=>m.g.visible=!player.seated);vb.textContent='🥽 VR’dan oyna'});
 }catch(e){alert('VR açılamadı: '+e.message)}};
 }
 window.__cw={get player(){return player},startBoss,get boss(){return boss},home,TOOLS,primary:()=>primary(),get xp(){return kXP},ents,chars,vehicles,world,sky,cam,input,start,step,setTool,secondary,enterExit,explode,serialize,deserialize,spawnPrefab,weld,teleport,groundY,secrets,open,closePanels,render:()=>renderer.render(scene,camera),info:renderer.info,V,select:(k,key)=>{selected={kind:k,key}},place};
@@ -3473,6 +3585,7 @@ Char.prototype.pose=function(dt,speed){
   for(const m of this.meshes){m.base=m.base||m.g.scale.clone();m.g.scale.copy(m.base)}
   let c=v&&SEAT[v.type];
   if(v&&v.kind==='prop'&&v.seat){const s=v.seat;c=[s.p[0],s.p[1]+s.s[1]/2+.1,s.p[2],.9,0,1.5,.17,1.1]}
+  this.sat=!!c; // VR: oturma duruşu uygulandı mı
   if(!c){pose1.call(this,dt,speed);return}
   const [x,y,z,k,lean,legA,legX,armA]=c,u=this.s*k,vq=v.obj.quaternion.clone();
   if(v.lean)vq.multiply(new THREE.Quaternion().setFromAxisAngle(V(0,0,1),v.lean.rotation.z));
